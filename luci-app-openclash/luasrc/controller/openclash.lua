@@ -1704,6 +1704,7 @@ function action_status()
 	local result = {
 		-- status fields
 		clash = status_data.clash,
+		running = is_running(),
 		daip = status_data.daip,
 		dase = status_data.dase,
 		db_foward_port = status_data.db_foward_port,
@@ -1808,14 +1809,35 @@ function process_status(name)
 	return result ~= nil and result ~= "" and not result:match("^%s*$")
 end
 
--- Liveness of a start-log session: every LOG_* line refreshes the file's mtime and the
--- watch loop stops on the same idle window, so neither a process scan nor a list of
--- operation scripts is needed here.
+-- Liveness of a start-log session: every LOG_* line refreshes the file's mtime, so a
+-- viewer that only tails the file can tell a running run from a settled one by age.
 local START_LOG_IDLE = 10
 
 local function start_log_live(logfile)
 	local stat = fs.stat(logfile)
 	return stat ~= nil and (stat.size or 0) > 0 and os.time() - (stat.mtime or 0) < START_LOG_IDLE
+end
+
+-- One definition of "an updater or the restart it triggers is still running": every
+-- updater keeps a PID file in the job registry until it exits, and the restart runs as
+-- the init script. The watcher defines it as a shell function, the Lua side calls it once.
+local OP_RUNNING_DEF =
+	"if [ \"$(ps --version 2>&1 | grep -c procps-ng)\" -eq 1 ]; then PS_CMD='ps -efw'; else PS_CMD='ps -w'; fi; " ..
+	"op_running() { ls /tmp/openclash_jobs.d 2>/dev/null | grep -q '^[0-9]' && return 0; " ..
+	"[ \"$($PS_CMD | grep -v grep | grep -c '/etc/init.d/openclash')\" -gt 0 ]; }; "
+
+-- start_log_op_running answers whether an updater or the restart it triggers can still
+-- write the log.
+local function start_log_op_running()
+	return SYS.call(OP_RUNNING_DEF .. "op_running") == 0
+end
+
+-- start_log_busy answers whether an operation can still write the file. A download can
+-- stay silent for minutes (curl prints nothing while it transfers), and a tail-only
+-- viewer would take that quiet stretch for the end of the run, dropping every line of
+-- the update and restart that follow.
+local function start_log_busy(logfile)
+	return start_log_live(logfile) or start_log_op_running()
 end
 
 -- grep patterns for the script a viewer asked to follow; the bracket around the first
@@ -1824,7 +1846,7 @@ local function liveness_patterns(script)
 	if script == "init" then
 		return { "/etc/init.d/[o]penclash" }
 	end
-	local escaped = script:gsub("%.", "%%.")
+	local escaped = script:gsub("%.", "\\.")
 	return { "[" .. escaped:sub(1, 1) .. "]" .. escaped:sub(2), "/etc/init.d/[o]penclash" }
 end
 
@@ -1936,6 +1958,7 @@ local function stream_log_and_parse(reader, opts)
 end
 
 function action_start()
+	-- script names reach a grep pattern and a string.format template, so only file-name characters pass
 	local logfile = "/tmp/openclash_start.log"
 	local sse = HTTP.formvalue("sse") == "1"
 	if sse then
@@ -1951,14 +1974,16 @@ function action_start()
 	local fresh = HTTP.formvalue("fresh") == "1"
 	-- "view" (and an empty name) means the caller only wants whatever session is on
 	-- disk; any other name is the script that caller just started to follow
-	local script = HTTP.formvalue("script") or ""
+	local script = (HTTP.formvalue("script") or ""):gsub("[^%w_.%-]", "")
 	local patterns = (script ~= "" and script ~= "view") and liveness_patterns(script) or nil
-	-- a viewer that just started an operation must not replay a finished session;
-	-- keep young files (the new run may already have written its first line)
+	-- a viewer that just started an operation must not replay a finished session; keep
+	-- young files (the new run may already have written its first line). EventSource
+	-- repeats the whole URL on every reconnect, so a session that can still receive lines
+	-- must not be wiped here: the replay is skipped by line id and the tail survives
 	if fresh then
 		local first = (fs.readfile(logfile) or ""):match("^([^\n]*)")
 		local ts = first and start_log_time(first)
-		if ts and os.time() - ts > 10 then
+		if ts and os.time() - ts > 10 and not start_log_busy(logfile) then
 			fs.writefile(logfile, "")
 		end
 	end
@@ -1991,14 +2016,14 @@ function action_start()
 			"if [ -n \"$cur_first\" ] && [ \"$cur_first\" != \"$first_line\" ]; then " ..
 			"first_line=$cur_first; echo '##OC-REPLAY-RESET##'; tail -c +1 \"$logfile\" 2>/dev/null; bytes=$new_bytes; seen=1; " ..
 			"elif [ \"$new_bytes\" -gt \"$bytes\" ] 2>/dev/null; then " ..
-			"if [ \"$(tail -c 1 \"$logfile\" 2>/dev/null)\" = \"$(printf '\\n')\" ]; then " ..
+			"if [ -z \"$(tail -c 1 \"$logfile\" 2>/dev/null | tr -d '\\n')\" ]; then " ..
 			"tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null; bytes=$new_bytes; " ..
 			"else tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null | awk '{ if (p) printf \"%%s\\n\", prev; prev = $0; p = 1 }'; " ..
 			"bytes=$((new_bytes - $(tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null | awk 'END { print length($0) }'))); " ..
 			"fi; seen=1; " ..
 			"elif [ \"$new_bytes\" -lt \"$bytes\" ] 2>/dev/null; then " ..
 			"first_line=$(head -n1 \"$logfile\" 2>/dev/null); echo '##OC-REPLAY-RESET##'; " ..
-			"if [ \"$(tail -c 1 \"$logfile\" 2>/dev/null)\" = \"$(printf '\\n')\" ]; then " ..
+			"if [ -z \"$(tail -c 1 \"$logfile\" 2>/dev/null | tr -d '\\n')\" ]; then " ..
 			"tail -c +1 \"$logfile\" 2>/dev/null; bytes=$new_bytes; " ..
 			"else tail -c +1 \"$logfile\" 2>/dev/null | awk '{ if (p) printf \"%%s\\n\", prev; prev = $0; p = 1 }'; " ..
 			"bytes=$((new_bytes - $(tail -c +1 \"$logfile\" 2>/dev/null | awk 'END { print length($0) }'))); " ..
@@ -2024,7 +2049,7 @@ function action_start()
 	else
 		-- the log is append-only and several scripts write it: a page-load probe shows it
 		-- only while a start script runs, otherwise it replays output from earlier runs
-		if HTTP.formvalue("probe") == "1" and not start_log_live(logfile) then
+		if HTTP.formvalue("probe") == "1" and not start_log_busy(logfile) then
 			if sse then
 				sse_frame(nil, "done", "{}")
 			else
@@ -2034,6 +2059,7 @@ function action_start()
 		end
 		cmd = string.format(
 			"logfile='%s'; " ..
+			OP_RUNNING_DEF ..
 			"bytes=$(wc -c < \"$logfile\" 2>/dev/null); bytes=${bytes:-0}; " ..
 			"[ \"$bytes\" -gt 0 ] && tail -c +1 \"$logfile\" 2>/dev/null; " ..
 			"first_line=$(head -n1 \"$logfile\" 2>/dev/null); " ..
@@ -2045,22 +2071,22 @@ function action_start()
 			"if [ -n \"$cur_first\" ] && [ \"$cur_first\" != \"$first_line\" ]; then " ..
 			"first_line=$cur_first; echo '##OC-REPLAY-RESET##'; tail -c +1 \"$logfile\" 2>/dev/null; bytes=$new_bytes; observed=1; idle=0; " ..
 			"elif [ \"$new_bytes\" -gt \"$bytes\" ] 2>/dev/null; then " ..
-			"if [ \"$(tail -c 1 \"$logfile\" 2>/dev/null)\" = \"$(printf '\\n')\" ]; then " ..
+			"if [ -z \"$(tail -c 1 \"$logfile\" 2>/dev/null | tr -d '\\n')\" ]; then " ..
 			"tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null; bytes=$new_bytes; " ..
 			"else tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null | awk '{ if (p) printf \"%%s\\n\", prev; prev = $0; p = 1 }'; " ..
 			"bytes=$((new_bytes - $(tail -c +$((bytes + 1)) \"$logfile\" 2>/dev/null | awk 'END { print length($0) }'))); " ..
 			"fi; observed=1; idle=0; " ..
 			"elif [ \"$new_bytes\" -lt \"$bytes\" ] 2>/dev/null; then " ..
 			"first_line=$(head -n1 \"$logfile\" 2>/dev/null); echo '##OC-REPLAY-RESET##'; " ..
-			"if [ \"$(tail -c 1 \"$logfile\" 2>/dev/null)\" = \"$(printf '\\n')\" ]; then " ..
+			"if [ -z \"$(tail -c 1 \"$logfile\" 2>/dev/null | tr -d '\\n')\" ]; then " ..
 			"tail -c +1 \"$logfile\" 2>/dev/null; bytes=$new_bytes; " ..
 			"else tail -c +1 \"$logfile\" 2>/dev/null | awk '{ if (p) printf \"%%s\\n\", prev; prev = $0; p = 1 }'; " ..
 			"bytes=$((new_bytes - $(tail -c +1 \"$logfile\" 2>/dev/null | awk 'END { print length($0) }'))); " ..
 			"fi; observed=1; idle=0; " ..
 			"else idle=$((idle + 1)); fi; " ..
-			"if [ \"$observed\" -eq 1 ] && [ \"$idle\" -ge 10 ]; then echo '##FINISHED##'; exit 0; fi; " ..
+			"if [ \"$observed\" -eq 1 ] && [ \"$idle\" -ge 10 ] && ! op_running; then echo '##FINISHED##'; exit 0; fi; " ..
 			"if [ \"$elapsed\" -ge 50 ]; then exit 0; fi; " ..
-			"if [ \"$observed\" -eq 0 ] && [ \"$elapsed\" -ge 3 ]; then echo '##FINISHED##'; exit 0; fi; " ..
+			"if [ \"$observed\" -eq 0 ] && [ \"$elapsed\" -ge 3 ] && ! op_running; then echo '##FINISHED##'; exit 0; fi; " ..
 			"sleep 1; elapsed=$((elapsed + 1)); " ..
 			"done",
 			logfile
@@ -5653,7 +5679,9 @@ function action_runtime_stats()
 	HTTP.prepare_content("application/json")
 
 	local service_up = service_running()
-	local offline = { status = "success", online = false }
+	-- the dialog ends its clock on the script, not on the log's settle window
+	local op_running = start_log_op_running()
+	local offline = { status = "success", online = false, op_running = op_running }
 	if service_up ~= nil then offline.service_running = service_up end
 
 	if not is_running() then
@@ -5680,6 +5708,7 @@ function action_runtime_stats()
 		providers = { total = 0, items = {} }
 	}
 	if service_up ~= nil then result.service_running = service_up end
+	result.op_running = op_running
 
 	local proxies_raw = core_api_get("/proxies")
 	local proxies = proxies_raw and json.parse(proxies_raw) or nil
@@ -7165,6 +7194,26 @@ local function oix_begin_login(code, state)
 	end)
 end
 
+local function oix_b64url(bytes)
+	return (nixio.bin.b64encode(bytes):gsub("=+$", ""):gsub("%+", "-"):gsub("/", "_"))
+end
+
+-- The panel only wants a PKCE pair and a state in the URL, and the browser brings the code back
+-- on its own, so the sign-in can start without a core. The verifier stays on the router; the
+-- challenge is its SHA-256, which reaches the panel as the base64url of the raw digest.
+local function oix_google_pkce()
+	local handle = io.open("/dev/urandom", "rb")
+	if not handle then return nil end
+	local random = handle:read(64)
+	handle:close()
+	if type(random) ~= "string" or #random ~= 64 then return nil end
+	local verifier = oix_b64url(random:sub(1, 32))
+	local digest = (SYS.exec("printf '%s' " .. UTIL.shellquote(verifier) .. " | sha256sum 2>/dev/null") or ""):match("^(%x+)")
+	if not digest or #digest ~= 64 then return nil end
+	local raw = digest:gsub("%x%x", function(byte) return string.char(tonumber(byte, 16)) end)
+	return oix_b64url(random:sub(33, 64)), verifier, oix_b64url(raw)
+end
+
 local function oix_owns_login(attempt)
 	local flow = json.parse(fs.readfile(OIX_GOOGLE_FLOW) or "")
 	uci:load("openclash")
@@ -7270,17 +7319,49 @@ local function oix_core_get(path, timeout)
 	return response, tonumber(status)
 end
 
-local function oix_wait_loaded()
-	oix_progress("loading", "Loading managed nodes...")
-	local ready = false
-	for _ = 1, 15 do
+-- A slow start is not a failure: geodata and big rule sets keep the core loading well past the
+-- fifteen seconds the old loop allowed. Wait while the unit or a start job is still alive, tick
+-- the elapsed time into the stream (the caller shows it on the button), and answer "did not
+-- start" only once nothing runs any more or the deadline passes.
+local OIX_WAIT_LOADED = 120
+
+local function oix_core_starting()
+	return is_running() or start_log_op_running()
+end
+
+local function oix_wait_core_start()
+	local started = os.time()
+	local reported = -1
+	while os.time() - started < OIX_WAIT_LOADED do
 		local _, status = oix_core_get("/version", 2)
-		if status == 200 then ready = true; break end
+		if status == 200 then return true end
+		if not oix_core_starting() then return false end
+		local elapsed = os.time() - started
+		if elapsed - reported >= 2 then
+			reported = elapsed
+			oix_progress("loading", string.format(luci.i18n.translate("Starting the oixCloud core (%d s)"), elapsed))
+		end
 		nixio.nanosleep(1, 0)
 	end
-	if not ready then return nil, "The oixCloud core did not start" end
-	local body, status = oix_core_get("/providers/proxies/oixCloud", 5)
-	if status ~= 200 then return nil, "Unable to load managed nodes" end
+	return false
+end
+
+-- A sign-in that already succeeded must not turn into "login failed" because the core is
+-- still loading: the caller passes nil, nil, "wait" for both the start timeout and the
+-- node-load timeout so the page can show the signed-in view with a please-wait hint.
+local function oix_wait_loaded()
+	oix_progress("loading", string.format(luci.i18n.translate("Starting the oixCloud core (%d s)"), 0))
+	if not oix_wait_core_start() then return nil, nil, "wait" end
+	oix_progress("loading", "Loading managed nodes...")
+	local body, status
+	local deadline = os.time() + OIX_WAIT_LOADED
+	repeat
+		body, status = oix_core_get("/providers/proxies/oixCloud", 5)
+		if status == 200 then break end
+		if not oix_core_starting() then break end
+		nixio.nanosleep(2, 0)
+	until os.time() >= deadline
+	if status ~= 200 then return nil, nil, "wait" end
 	local ok, provider = pcall(json.parse, body or "")
 	if not ok or type(provider) ~= "table" or type(provider.proxies) ~= "table" or #provider.proxies == 0 then
 		return nil, "No managed nodes were loaded"
@@ -7464,12 +7545,22 @@ local function fetch_oix_sub(token, select_profile, requested)
 	if not saved then return nil, "Unable to save subscription; existing configuration was kept" end
 	if saved.error then return nil, saved.error, saved.code end
 	if not saved.activate then return true, saved.warning end
+	-- The commit above writes the cursor's whole view of the config, so an enable=0 read before
+	-- another page toggled it lands in the file and the restart below answers "now disabled".
+	uci:load("openclash")
+	if uci:get("openclash", "config", "enable") ~= "1" then
+		uci:set("openclash", "config", "enable", "1")
+		if not uci:commit("openclash") then return true, "Configuration was saved, but OpenClash could not start" end
+	end
 	oix_progress("restarting", "Restarting...")
 	if SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1") ~= 0 then
 		return true, "Configuration was saved, but OpenClash could not start"
 	end
-	local loaded, warning = oix_wait_loaded()
+	local loaded, warning, waiting = oix_wait_loaded()
 	if not loaded then
+		if waiting then
+			return true, "Signed in; the oixCloud core is still starting, please wait", "waiting"
+		end
 		return true, string.format(luci.i18n.translate("Configuration was saved, but activation failed: %s"), luci.i18n.translate(warning))
 	end
 	return true, warning
@@ -7592,7 +7683,7 @@ function oix_login()
 	elseif warning then
 		warning = luci.i18n.translate(warning)
 	end
-	stream_line(json.stringify({stage = "done", result = 200, suggest_node_filter = suggest_node_filter, warning = warning}))
+	stream_line(json.stringify({stage = "done", result = 200, suggest_node_filter = suggest_node_filter, waiting = code == "waiting" or nil, warning = warning}))
 end
 
 function oix_google_begin()
@@ -7603,28 +7694,17 @@ function oix_google_begin()
 		HTTP.write_json({error = luci.i18n.translate("Google sign-in is only available when OpenClash is opened from a local network address")})
 		return
 	end
-	local attempt = oix_begin_login()
-	if not attempt then
+	local state, verifier, challenge = oix_google_pkce()
+	local attempt = state and oix_begin_login()
+	if not attempt or not oix_with_google_flow(function()
+		return oix_owns_login(attempt) and oix_write_private(OIX_GOOGLE_FLOW, {state = state, verifier = verifier, expires = os.time() + 600})
+	end) then
 		HTTP.write_json({error = luci.i18n.translate("Unable to start Google sign-in")})
 		return
 	end
-	local ready, core_err = oix_ensure_core()
-	if not ready then
-		HTTP.write_json({error = luci.i18n.translate(core_err)})
-		return
-	end
-	-- the verifier stays on the router; the browser only carries its challenge
-	local grant = fs.oix_cli("google-start", {
-		redirect_uri = origin .. "/luci-static/resources/openclash/oix_google_callback.html"
-	})
-	if not grant or type(grant.url) ~= "string" or type(grant.state) ~= "string" or type(grant.code_verifier) ~= "string"
-		or not oix_with_google_flow(function()
-			return oix_owns_login(attempt) and oix_write_private(OIX_GOOGLE_FLOW, {state = grant.state, verifier = grant.code_verifier, expires = os.time() + 600})
-		end) then
-		HTTP.write_json({error = luci.i18n.translate("Unable to start Google sign-in")})
-		return
-	end
-	HTTP.write_json({state = grant.state, url = grant.url})
+	HTTP.write_json({state = state, url = string.format(
+		"https://oixcloud.com/auth/client/google?client_id=openclash&code_challenge=%s&code_challenge_method=S256&redirect_uri=%s&state=%s",
+		challenge, HTTP.urlencode(origin .. "/luci-static/resources/openclash/oix_google_callback.html"), state)})
 end
 
 -- website pages the plugin links to; the core knows their addresses
@@ -7803,7 +7883,7 @@ function oix_checkin()
 			fs.writefile(path, json.stringify(info))
 			fs.append_log(string.format("%s [Info] oixCloud Checkin Successful, Result:【%s】", os.date("%Y-%m-%d %H:%M:%S"), tostring(reply.checkin)))
 		elseif reply then
-			info = {msg = oix_cli_error(reply, "oixCloud Checkin Failed! Please Check And Try Again...")}
+			info = {msg = oix_cli_error(reply, "oixCloud check-in failed, please try again later")}
 			fs.append_log(string.format("%s [Info] oixCloud Checkin Failed, Result:【%s】", os.date("%Y-%m-%d %H:%M:%S"), tostring(reply.error)))
 		else
 			fs.append_log(os.date("%Y-%m-%d %H:%M:%S") .. " [Info] oixCloud Checkin Failed! Please Check And Try Again...")
